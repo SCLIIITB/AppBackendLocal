@@ -6,6 +6,12 @@ require('./Models/db');
 const UserRouter = require('./routes/user')
 
 
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
+
 var bodyParser = require('body-parser');
 app.use(bodyParser.json({limit: "500mb"}));
 app.use(bodyParser.urlencoded({limit: "500mb", extended: true, parameterLimit:500000}));

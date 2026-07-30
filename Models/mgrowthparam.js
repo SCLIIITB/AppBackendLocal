@@ -18,8 +18,8 @@ const mgrowthParams = new mongoose.Schema({
 
     image3Url: [
         {
-            type: Buffer,
-            require: true
+            type: String,
+            require: false
         }
     ]
 });

@@ -28,7 +28,7 @@ def Distance_finder(Focal_Length, real_face_width, face_width_in_frame):
 app = Flask(__name__)
 CORS(app)
 MAX_DIMENSION = 200 
-client = MongoClient('mongodb://localhost:27017/')
+client = MongoClient('mongodb+srv://deekshaiiitb_db_user:WWhvnNU5t3euRkVa@cluster0.umlwnjv.mongodb.net')
 db = client['test']
 maize_collection = db['maizes']
 tomato_collection = db['tomatoes']
@@ -206,6 +206,37 @@ def download_tomato_folder():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
      
+# Global YOLO model initialization (loaded once at startup)
+yolo_model = None
+try:
+    if os.path.exists('best.pt'):
+        yolo_model = YOLO('best.pt')
+        print("YOLO model loaded successfully.")
+    else:
+        print("Warning: best.pt model file not found!")
+except Exception as e:
+    print(f"Error loading YOLO model: {e}")
+
+# Pre-calculate reference image width if available
+ref_width = 100.0
+try:
+    ref_img_path = None
+    for name in ['ref_image.JPG', 'ref_image.jpg', 'ref_image.png']:
+        if os.path.exists(name):
+            ref_img_path = name
+            break
+    
+    if ref_img_path and yolo_model:
+        ref_img = cv2.imread(ref_img_path)
+        if ref_img is not None:
+            ref_res = yolo_model(ref_img)
+            if len(ref_res[0].boxes.xyxy) > 0:
+                ref_x1, ref_y1, ref_x2, ref_y2 = ref_res[0].boxes.xyxy[0, :]
+                ref_width = float(ref_x2 - ref_x1)
+                print(f"Calculated reference width: {ref_width}")
+except Exception as e:
+    print(f"Error calculating reference width: {e}")
+
 @app.route('/')
 def hello_world():
     return 'Hello, world!'
@@ -214,57 +245,74 @@ def hello_world():
 def process_image():
     try:        
         data = request.json
+        if not data or 'image' not in data:
+            return jsonify({"error": "No image provided"}), 400
+
         base64Image = data['image']
+        if ',' in base64Image:
+            base64Image = base64Image.split(',')[1]
+
         image_bytes = io.BytesIO(base64.b64decode(base64Image))
-        image = Image.open(image_bytes)        
-        img = np.array(image)  # Convert PIL image to NumPy array
+        image = Image.open(image_bytes).convert("RGB")        
+        img = np.array(image)
 
         # Ensure proper channel order for OpenCV (RGB -> BGR)
         img_cv = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
 
-        model = YOLO('best.pt')
-        result = model(img_cv)
+        global yolo_model
+        if yolo_model is None:
+            if os.path.exists('best.pt'):
+                yolo_model = YOLO('best.pt')
+            else:
+                return jsonify({"error": "YOLO model best.pt not found on server"}), 500
+
+        result = yolo_model(img_cv)
 
         x1, y1, x2, y2 = 0, 0, image.width, image.height
-        ref_image = cv2.imread('ref_image.jpg')
-        ref_result = model(ref_image)
-        ref_x1, ref_y1, ref_x2, ref_y2 = ref_result[0].boxes.xyxy[0, :]
-        ref_width = ref_x2 - ref_x1
+        distance = 0.0
+        boxes_detected = []
 
-        if len(result[0].boxes.xyxy) != 0:
-            x1, y1, x2, y2 = result[0].boxes.xyxy[0, :]
-
-            # Draw rectangle directly using OpenCV on the NumPy array
+        if len(result[0].boxes) > 0:
             draw = ImageDraw.Draw(image)
-            draw.rectangle([(int(x1), int(y1)), (int(x2), int(y2))], outline='red', width=2)
+            for box in result[0].boxes:
+                coords = box.xyxy[0].tolist()
+                bx1, by1, bx2, by2 = int(coords[0]), int(coords[1]), int(coords[2]), int(coords[3])
+                conf = float(box.conf[0]) if hasattr(box, 'conf') and len(box.conf) > 0 else 1.0
+                
+                # Draw thick red bounding box rectangle
+                draw.rectangle([(bx1, by1), (bx2, by2)], outline='red', width=5)
+                boxes_detected.append({
+                    "coordinate1": [bx1, by1],
+                    "coordinate2": [bx2, by2],
+                    "confidence": round(conf, 2)
+                })
 
-            # Calculate the distance
+            # Primary bounding box used for focal distance calculation
+            x1_b, y1_b, x2_b, y2_b = result[0].boxes.xyxy[0, :]
+            x1, y1, x2, y2 = float(x1_b), float(y1_b), float(x2_b), float(y2_b)
             w = x2 - x1
-            focal_len_image = Focal_Length_Finder(Known_distance_front, Known_width_front, ref_width)
-            distance = Distance_finder(focal_len_image, Known_width_front, w)
-            print("Distance from camera to object is ", distance, " cm")
-        width, height = image.size
-        if width > height:
-            new_width = MAX_DIMENSION
-            new_height = int((MAX_DIMENSION / width) * height)
+            if w > 0:
+                focal_len_image = Focal_Length_Finder(Known_distance_front, Known_width_front, ref_width)
+                distance = float(Distance_finder(focal_len_image, Known_width_front, w))
+                print(f"Detected {len(boxes_detected)} bounding box(es). Distance: {distance} cm")
         else:
-            new_height = MAX_DIMENSION
-            new_width = int((MAX_DIMENSION / height) * width)
-        
-        resized_image = image
+            print("No bounding boxes detected by YOLO model for this image.")
+
         img_byte_array = io.BytesIO()  
-        resized_image.save(img_byte_array, format='JPEG')
+        image.save(img_byte_array, format='JPEG')
         encoded_img_data = base64.b64encode(img_byte_array.getvalue()).decode()
-        json_return = jsonify({
+
+        return jsonify({
             "image": encoded_img_data,
-            "coordinate1": [x1.item(), y1.item()], 
-            "coordinate2": [x2.item(), y2.item()],
-            "distance": float(distance)
+            "coordinate1": [float(x1), float(y1)], 
+            "coordinate2": [float(x2), float(y2)],
+            "distance": round(float(distance), 2),
+            "box_count": len(boxes_detected),
+            "boxes": boxes_detected
         })
 
-        return json_return
-
     except Exception as e:
+        print(f"Error in process_image: {e}")
         return jsonify({"error": str(e)}), 500
    
 

@@ -36,16 +36,16 @@ const growthParams = new mongoose.Schema({
         require: true,
     },
     image1Url: {
-        type: Buffer,
-        require: true,
+        type: String,
+        require: false,
     },
     image2Url: {
-        type: Buffer,
-        require: true,
+        type: String,
+        require: false,
     },
     image3Url: {
-        type: Buffer,
-        require: true,
+        type: String,
+        require: false,
     },
     coordinates1: [[Number]], 
     coordinates2: [[Number]], 

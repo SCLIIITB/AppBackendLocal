@@ -17,32 +17,38 @@ const { TopologyDescription } = require('mongodb');
 const { get } = require('http');
 
 exports.createUser = async (req, res) => {
-  //// console.log("create user")
-  var name = req.body.name;
-  var email = req.body.email;
-  var verificationtoken = crypto.randomBytes(16).toString('hex');
-  var verified = false;
-  // var phonenumber = req.body.phonenumber;
-  var gender = req.body.gender;
-  // var dob = req.body.dob;
-  var password = req.body.password;
-  var otp = "0000";
+  try {
+    var name = req.body.name;
+    var email = req.body.email;
+    var verificationtoken = crypto.randomBytes(16).toString('hex');
+    var verified = false;
+    var gender = req.body.gender;
+    var password = req.body.password;
+    var otp = "0000";
 
-  // to check if user exists with same name or email
-  const isnewUser1 = await User.findOne({ email: email });
-  const isnewUser2 = await User.findOne({ name: name });
+    const isnewUser1 = await User.findOne({ email: email });
+    const isnewUser2 = await User.findOne({ name: name });
 
-  if (isnewUser1 || isnewUser2 ) return res.json({ success: false, message: 'Email or Username is already in use' })
-  
-  const salt = await bcrypt.genSalt(10)
-  password = await bcrypt.hash(password, salt);
-  
-  const user = await User({ name, email, verificationtoken, verified, gender, password, otp});
-  const token = jwt.sign({ _id: user._id, name: name }, process.env.JWT_SECRET_KEY, { expiresIn: "7d" })
-  await user.save();
+    if (isnewUser1 || isnewUser2 ) return res.json({ success: false, message: 'Email or Username is already in use' });
+    
+    const salt = await bcrypt.genSalt(10);
+    password = await bcrypt.hash(password, salt);
+    
+    const user = await User({ name, email, verificationtoken, verified, gender, password, otp});
+    const token = jwt.sign({ _id: user._id, name: name }, process.env.JWT_SECRET_KEY, { expiresIn: "7d" });
+    await user.save();
 
-  sendEmail(email, verificationtoken);
-  return res.send({ success: true, token: token });
+    try {
+      sendEmail(email, verificationtoken);
+    } catch (err) {
+      console.log('Error sending email:', err);
+    }
+
+    return res.send({ success: true, token: token });
+  } catch (error) {
+    console.error('Error in createUser:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Server error' });
+  }
 }
 
 const sendEmail = async (email, token) => {
@@ -128,12 +134,16 @@ exports.addFarm = async (req, res) => {
 }
 
 exports.getName = async (req, res) => {
-  // console.log("getname")
-  var token = req.body.token;
-  // const verify = await jwt.verify(token, process.env.JWT_SECRET_KEY)
-  // var id = verify._id;
-  // const user = await User.getdetails(id);
-  return res.send({ name: ''});
+  try {
+    var token = req.body.token;
+    if (!token) return res.send({ name: '' });
+    const verify = await jwt.verify(token, process.env.JWT_SECRET_KEY);
+    var id = verify._id;
+    const user = await User.findById(id);
+    return res.send({ name: user ? user.name : '' });
+  } catch (error) {
+    return res.send({ name: '' });
+  }
 }
 
 exports.forgetPassword = async (req, res) => {
@@ -439,31 +449,32 @@ exports.addpicking = async (req,res) => {
 }
 
 exports.addgrowthparams = async (req, res) => {
-  console.log("In growth parameter")
+  console.log("In growth parameter, cropid:", req.body.cropid);
   var cropid = req.body.cropid;
-  var selectedgp = req.body.selectedgp;
-  var days = req.body.days;
-  var plantheight = req.body.plantheight;
-  var girth = req.body.girth;
-  var numberofbranches = req.body.noofbranches;
-  var lwp = req.body.lwp;
-  var canopyspread = req.body.canopy;
-  var lai = req.body.lai;
-  var image1Url = req.body.image1Url;
-  var image2Url = req.body.image2Url;
-  var image3Url = req.body.image3Url;
-  var coordinates1 = req.body.coordinates1;
-  var coordinates2 = req.body.coordinates2;
-  var coordinates3 = req.body.coordinates3;
-  console.log(days)
-  console.log(selectedgp)
+  var selectedgp = String(req.body.selectedgp !== undefined && req.body.selectedgp !== null ? req.body.selectedgp : "0");
+  var days = String(req.body.days || "");
+  var plantheight = String(req.body.plantheight || "");
+  var girth = String(req.body.girth || "");
+  var numberofbranches = String(req.body.noofbranches || "");
+  var lwp = String(req.body.lwp || "");
+  var canopyspread = String(req.body.canopy || "");
+  var lai = String(req.body.lai || "");
+  var image1Url = req.body.image1Url || "";
+  var image2Url = req.body.image2Url || "";
+  var image3Url = req.body.image3Url || "";
+  var coordinates1 = req.body.coordinates1 || [0, 0];
+  var coordinates2 = req.body.coordinates2 || [0, 0];
+  var coordinates3 = req.body.coordinates3 || [0, 0];
+
   try {
-    var growthParams = GrowthParameters({ days,selectedgp, plantheight, girth, numberofbranches, lwp, canopyspread, lai, image1Url, image2Url, image3Url,coordinates1,coordinates2,coordinates3 });
-    await Tomato.findByIdAndUpdate(cropid, { $push: { dapData: growthParams } } );
+    var growthParams = GrowthParameters({ days, selectedgp, plantheight, girth, numberofbranches, lwp, canopyspread, lai, image1Url, image2Url, image3Url, coordinates1, coordinates2, coordinates3 });
+    const updatedTomato = await Tomato.findByIdAndUpdate(cropid, { $push: { dapData: growthParams } }, { new: true });
     await growthParams.save();
-    return res.send({ success: true, message: "New growthparameter added succesfully!", growthparameters: growthParams });
+    console.log("Successfully saved growth parameters for Tomato ID:", cropid);
+    return res.send({ success: true, message: "New growthparameter added succesfully!", growthparameters: growthParams, tomato: updatedTomato });
   } catch (e) {
-    return res.send({ success: false, message: "Cannot add a growthparameter. Please try again" });
+    console.error("Error saving growth parameter:", e);
+    return res.send({ success: false, message: "Cannot add a growthparameter. Please try again", error: e.message });
   }
 }
 
@@ -560,14 +571,17 @@ exports.addCrop = async (req, res) => {
 }
 
 exports.getFarm = async (req, res) => {
-  // console.log("getFarm")
-  var token = req.body.token;
-  var token = req.body.token;
-  const verify = await jwt.verify(token, process.env.JWT_SECRET_KEY)
-  var id = verify._id;
-  const farm = await User.findById(id).populate("farms");
-  temp = farm ? farm["farms"] : [];
-  return res.send(temp)
+  try {
+    var token = req.body.token;
+    if (!token) return res.send([]);
+    const verify = await jwt.verify(token, process.env.JWT_SECRET_KEY);
+    var id = verify._id;
+    const farm = await User.findById(id).populate("farms");
+    var temp = farm ? farm["farms"] : [];
+    return res.send(temp);
+  } catch (error) {
+    return res.send([]);
+  }
 }
 
 exports.getGrowthParams = async (req,res) => {
@@ -586,26 +600,28 @@ exports.getPickings = async (req,res) => {
 }
 
 exports.getCrop = async (req, res) => {
-  // console.log("getcrop")
-  var token = req.body.token;
-  // console.log(token)
-  const verify = await jwt.verify(token, process.env.JWT_SECRET_KEY)
-  var id = verify._id;
-  const farm_id = req.body.farm_id;
-  // console.log("Farm ID in getCrop- ", farm_id)
-  const maize = await Farm.findById(farm_id).populate({
-    path: "maizes",
-    select: "-kneeheight.image3Url -tassellingstage.image3Url -grainfilling.image3Url -harvest.image3Url -physiological.image3Url"
-  });
-  const sunflower = await Farm.findById(farm_id).populate({
-    path: "sunflowers",
-    select: "-vegetative.image1Url -vegetative.image2Url -vegetative.image3Url -flowerinitiation.image1Url -flowerinitiation.image2Url -flowerinitiation.image3Url -grainfillinig.image1Url -grainfillinig.image2Url -grainfillinig.image3Url -harvest.image1Url -harvest.image2Url -harvest.image3Url -physiological.image1Url -physiological.image2Url -physiological.image3Url"
-  });
-  const tomato = await Farm.findById(farm_id).populate({
-    path: "tomatoes",
-    select: "-dapData.image1Url -dapData.image2Url -dapData.image3Url"
-  });
-  return res.send({ maize:maize? maize["maizes"]: [], sunflower: sunflower? sunflower["sunflowers"]:[] , tomato: tomato?tomato["tomatoes"]:[] })
+  try {
+    var token = req.body.token;
+    if (!token) return res.send({ maize: [], sunflower: [], tomato: [] });
+    const verify = await jwt.verify(token, process.env.JWT_SECRET_KEY);
+    var id = verify._id;
+    const farm_id = req.body.farm_id;
+    const maize = await Farm.findById(farm_id).populate({
+      path: "maizes",
+      select: "-kneeheight.image3Url -tassellingstage.image3Url -grainfilling.image3Url -harvest.image3Url -physiological.image3Url"
+    });
+    const sunflower = await Farm.findById(farm_id).populate({
+      path: "sunflowers",
+      select: "-vegetative.image1Url -vegetative.image2Url -vegetative.image3Url -flowerinitiation.image1Url -flowerinitiation.image2Url -flowerinitiation.image3Url -grainfillinig.image1Url -grainfillinig.image2Url -grainfillinig.image3Url -harvest.image1Url -harvest.image2Url -harvest.image3Url -physiological.image1Url -physiological.image2Url -physiological.image3Url"
+    });
+    const tomato = await Farm.findById(farm_id).populate({
+      path: "tomatoes",
+      select: "-dapData.image1Url -dapData.image2Url -dapData.image3Url"
+    });
+    return res.send({ maize: maize ? maize["maizes"] : [], sunflower: sunflower ? sunflower["sunflowers"] : [], tomato: tomato ? tomato["tomatoes"] : [] });
+  } catch (error) {
+    return res.send({ maize: [], sunflower: [], tomato: [] });
+  }
 }
 
 
@@ -615,20 +631,24 @@ exports.getTomato = async (req, res) => {
   return res.send({ tomato: tomato });
 }
 
-exports.getMaize = async (req,res) => {
-  // console.log("getMaize")
-  var id = req.body.cropid;
-  const tomato = await Maize.findById(id);
-  return res.send({maize: maize})
+exports.getMaize = async (req, res) => {
+  try {
+    var id = req.body.cropid;
+    const maize = await Maize.findById(id);
+    return res.send({ maize: maize });
+  } catch (error) {
+    return res.send({ maize: null, error: error.message });
+  }
 }
 
-exports.getSunflower = async (req,res) => {
-  // console.log("getSunflower")
-  var id = req.body.cropid;
-  const tomato = await Sunflower.findById(id);
-  // console.log(tomato)
-  return res.send({sunflower: tomato})
-  //return res.send({sunflower: sunflower})
+exports.getSunflower = async (req, res) => {
+  try {
+    var id = req.body.cropid;
+    const sunflower = await Sunflower.findById(id);
+    return res.send({ sunflower: sunflower });
+  } catch (error) {
+    return res.send({ sunflower: null, error: error.message });
+  }
 }
 
 exports.getSunflowerparameters = async (req, res) => {
@@ -645,6 +665,9 @@ exports.getMaizeparameters = async (req, res) => {
 exports.verify_token = async (req, res) => {
   // console.log("verifyToken")
   var token = req.body.token;
+  if (!token) {
+    return res.send({ result: false });
+  }
   jwt.verify(token, process.env.JWT_SECRET_KEY, function (err, decode) {
     if (err) {
       return res.send({ result: false });
