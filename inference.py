@@ -9,6 +9,9 @@ import base64
 from flask_cors import CORS
 from pymongo import MongoClient
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 import zipfile
 import json
 import cv2 
@@ -28,7 +31,7 @@ def Distance_finder(Focal_Length, real_face_width, face_width_in_frame):
 app = Flask(__name__)
 CORS(app)
 MAX_DIMENSION = 200 
-client = MongoClient('mongodb+srv://deekshaiiitb_db_user:WWhvnNU5t3euRkVa@cluster0.umlwnjv.mongodb.net')
+client = MongoClient(os.getenv('MONGO_URI'))
 db = client['test']
 maize_collection = db['maizes']
 tomato_collection = db['tomatoes']
