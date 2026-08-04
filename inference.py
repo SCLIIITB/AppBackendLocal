@@ -339,7 +339,7 @@ def process_image():
             if os.path.exists('best.pt'):
                 yolo_model = YOLO('best.pt')
             else:
-                return jsonify({"error": "YOLO model best.pt not found on server"}), 500
+                return jsonify({"error": "YOLO model best.pt not found on server."}), 500
 
         result = yolo_model(img_cv)
 
