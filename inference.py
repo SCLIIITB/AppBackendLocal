@@ -1,6 +1,6 @@
 from flask import Flask, request, jsonify,send_file
 from torchvision import transforms
-from PIL import Image, ImageDraw, ExifTags
+from PIL import Image, ImageDraw, ImageOps, ExifTags
 from ultralytics import YOLO
 import io
 import numpy as np
@@ -247,16 +247,88 @@ def hello_world():
 @app.route('/process_image', methods=['POST'])
 def process_image():
     try:        
-        data = request.json
-        if not data or 'image' not in data:
-            return jsonify({"error": "No image provided"}), 400
+        raw_bytes = None
 
-        base64Image = data['image']
-        if ',' in base64Image:
-            base64Image = base64Image.split(',')[1]
+        # 1. Handle multipart/form-data file upload
+        if request.files:
+            file_key = 'image' if 'image' in request.files else ('file' if 'file' in request.files else list(request.files.keys())[0])
+            file = request.files[file_key]
+            raw_bytes = file.read()
 
-        image_bytes = io.BytesIO(base64.b64decode(base64Image))
-        image = Image.open(image_bytes).convert("RGB")        
+        # 2. Handle JSON or form payload
+        if raw_bytes is None:
+            data = request.get_json(force=True, silent=True) or request.form
+            if data is not None and ('image' in data or 'file' in data or 'img' in data):
+                base64_str = data.get('image') or data.get('file') or data.get('img')
+                if not isinstance(base64_str, str) or not base64_str.strip():
+                    return jsonify({"error": "No valid base64 image data found in JSON payload"}), 400
+                
+                print(f"DEBUG: Received base64_str of length {len(base64_str)}.")
+                print(f"DEBUG: base64_str snippet: {base64_str[:100]}")
+                if ',' in base64_str:
+                    base64_str = base64_str.split(',', 1)[1]
+                # Remove all newlines, carriage returns, and spaces
+                base64_str = base64_str.replace('\n', '').replace('\r', '').replace(' ', '+')
+                missing_padding = len(base64_str) % 4
+                if missing_padding:
+                    base64_str += '=' * (4 - missing_padding)
+                try:
+                    raw_bytes = base64.b64decode(base64_str, validate=False)
+                    print(f"DEBUG: b64decode successful. raw_bytes length: {len(raw_bytes)}")
+                except Exception as b64_err:
+                    print(f"Base64 decoding failed: {b64_err}")
+                    return jsonify({"error": f"Invalid base64 encoding: {str(b64_err)}"}), 400
+
+        # 3. Handle raw binary POST body
+        if raw_bytes is None and not request.is_json and request.data:
+            raw_bytes = request.data
+            print(f"DEBUG: Received raw binary request.data of length: {len(raw_bytes)}")
+
+        if not raw_bytes or len(raw_bytes) == 0:
+            print("Error in process_image: No valid image data provided.")
+            return jsonify({"error": "No valid image data or file provided in request"}), 400
+        else:
+            print(f"DEBUG: Final raw_bytes snippet: {raw_bytes[:50]}")
+
+        # Decode image using PIL with OpenCV fallback
+        image = None
+        try:
+            image_stream = io.BytesIO(raw_bytes)
+            img_pil = Image.open(image_stream)
+            img_pil = ImageOps.exif_transpose(img_pil)  # Auto-rotate based on EXIF tag
+            image = img_pil.convert("RGB")
+        except Exception as pil_err:
+            print(f"PIL Image.open failed: {pil_err}. Trying OpenCV fallback...")
+            try:
+                nparr = np.frombuffer(raw_bytes, np.uint8)
+                cv_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                if cv_img is not None:
+                    cv_img_rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
+                    image = Image.fromarray(cv_img_rgb)
+            except Exception as cv_err:
+                print(f"OpenCV decoding failed: {cv_err}")
+
+        if image is None:
+            # Print the first 20 bytes in hex for debugging
+            if raw_bytes:
+                hex_dump = ' '.join(f'{b:02x}' for b in raw_bytes[:20])
+                print(f"Error in process_image: Cannot identify image file. First 20 bytes: {hex_dump}")
+            else:
+                print("Error in process_image: Cannot identify image file from input bytes (raw_bytes is empty).")
+
+            # Dump the failing bytes to disk for inspection
+            try:
+                with open("debug_failed_image.bin", "wb") as f:
+                    f.write(raw_bytes)
+                print("DEBUG: Dumped raw_bytes to debug_failed_image.bin")
+            except Exception as e:
+                print("DEBUG: Failed to write debug_failed_image.bin:", e)
+            
+            return jsonify({"error": "Cannot identify image file. Please provide a valid image (JPEG/PNG)."}), 400
+
+        # Resize image to 400x400 pixels before processing
+        image = image.resize((400, 400))
+
         img = np.array(image)
 
         # Ensure proper channel order for OpenCV (RGB -> BGR)
@@ -297,7 +369,7 @@ def process_image():
             if w > 0:
                 focal_len_image = Focal_Length_Finder(Known_distance_front, Known_width_front, ref_width)
                 distance = float(Distance_finder(focal_len_image, Known_width_front, w))
-                print(f"Detected {len(boxes_detected)} bounding box(es). Distance: {distance} cm")
+                #print(f"Detected {len(boxes_detected)} bounding box(es). Distance: {distance} cm")
         else:
             print("No bounding boxes detected by YOLO model for this image.")
 
