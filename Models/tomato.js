@@ -48,10 +48,37 @@ const dapSchema = new mongoose.Schema({
     },
     coordinates1: [[Number]], 
     coordinates2: [[Number]], 
-    coordinates3: [[Number]], 
+    coordinates3: [[Number]],
+    // Plants YOLO detected in each photo when it was taken in the app (null = not known)
+    plantsDetected1: { type: Number, default: null },
+    plantsDetected2: { type: Number, default: null },
+    plantsDetected3: { type: Number, default: null },
+    // True when the user had plant detection turned off when taking this photo
+    detectionSkipped1: { type: Boolean, default: false },
+    detectionSkipped2: { type: Boolean, default: false },
+    detectionSkipped3: { type: Boolean, default: false },
+    // Written by the inference server when an admin runs the yield models on this
+    // entry's photos. Counts come from the photo with the highest total count.
+    modelResults: {
+        growthStage: String,
+        rawCount: Number,
+        semiRipeCount: Number,
+        ripeCount: Number,
+        totalCount: Number,
+        estimatedWeight: Number,   // grams per plant, from the regression model
+        bestImage: Number,         // 1 = top view, 2 = side view 1, 3 = side view 2
+        perImage: [{ image: Number, plantsDetected: Number, totalCount: Number, error: String, _id: false }],
+        error: String,
+        runAt: Date,
+    },
 });
 
 const tomatoSchema = new mongoose.Schema({
+    // The plot (Models/plot.js) this plant belongs to; empty for records made before plots existed
+    plot: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Plot',
+    },
     sampleid: {
         type: String,
         require: true,

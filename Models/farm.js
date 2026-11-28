@@ -5,9 +5,23 @@ const Tomato = require('../Models/tomato')
 const Crop = require('../Models/crop');
 
 const farmSchema = new mongoose.Schema({
+    plots: [
+        {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'Plot'
+        }
+    ],
     farmname: {
         type: String,
         require: true
+    },
+    // Farm area and its unit: 'sqft' (default), 'acre' or 'sqm'
+    farmarea: {
+        type: String
+    },
+    farmareaunit: {
+        type: String,
+        default: 'sqft'
     },
 
     tomatoes: [

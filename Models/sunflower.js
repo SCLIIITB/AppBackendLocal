@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const sunflowerSchema = new mongoose.Schema({
+    // The plot (Models/plot.js) this plant belongs to; empty for records made before plots existed
+    plot: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Plot',
+    },
     sampleid: {
         type: String,
         require: true

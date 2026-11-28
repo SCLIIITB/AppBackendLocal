@@ -4,6 +4,7 @@ require('dotenv').config();
 const app = express();
 require('./Models/db');
 const UserRouter = require('./routes/user')
+const AdminRouter = require('./routes/admin')
 
 
 app.use(cors({
@@ -17,6 +18,7 @@ app.use(bodyParser.json({limit: "500mb"}));
 app.use(bodyParser.urlencoded({limit: "500mb", extended: true, parameterLimit:500000}));
 
 app.use(UserRouter);
+app.use(AdminRouter);
 app.get('/', (req, res) => {
     res.send('Hello world');
 });

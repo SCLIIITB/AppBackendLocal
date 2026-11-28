@@ -17,6 +17,12 @@ import json
 import cv2
 import base64
 import tempfile
+import datetime
+import functools
+import hashlib
+import hmac
+import time
+from bson import ObjectId
 from Ollama import process_image_bytes as ollama_process_image_bytes
 from Ollama import count_tomatoes_bytes as ollama_count_tomatoes_bytes
 from estimateWeight import tomatoWeightEstimation
@@ -39,9 +45,59 @@ client = MongoClient(os.getenv('MONGO_URI'))
 db = client['test']
 maize_collection = db['maizes']
 tomato_collection = db['tomatoes']
-sunflower_collection = db['sunflowers']\
+sunflower_collection = db['sunflowers']
+
+# ---------- Login check ----------
+# The Node API signs logins as HS256 JWTs with JWT_SECRET_KEY; verify them the same
+# way here (standard library only). The admin login carries role "admin".
+
+def _b64url_decode(part):
+    return base64.urlsafe_b64decode(part + '=' * (-len(part) % 4))
+
+
+def verify_token(token):
+    """Returns the token's payload if it is valid and not expired, otherwise None."""
+    secret = (os.getenv('JWT_SECRET_KEY') or '').strip().encode()
+    if not secret or not token:
+        return None
+    try:
+        header_b64, payload_b64, signature_b64 = token.split('.')
+        header = json.loads(_b64url_decode(header_b64))
+        if header.get('alg') != 'HS256':
+            return None
+        expected = hmac.new(secret, f'{header_b64}.{payload_b64}'.encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, _b64url_decode(signature_b64)):
+            return None
+        payload = json.loads(_b64url_decode(payload_b64))
+        if 'exp' in payload and time.time() > float(payload['exp']):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def current_login():
+    auth = request.headers.get('Authorization', '')
+    return verify_token(auth[7:]) if auth.startswith('Bearer ') else None
+
+
+def require_login(admin_only=False):
+    def decorator(view):
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):
+            login = current_login()
+            if login is None:
+                return jsonify({'error': 'Authentication required'}), 401
+            if admin_only and login.get('role') != 'admin':
+                return jsonify({'error': 'Admin access only'}), 403
+            return view(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
 
 @app.route('/download-sunflower', methods=['GET'])
+@require_login(admin_only=True)
 def download_sunflower_folder():
     try:
         temp_dir = 'temp_sunflower_folder'
@@ -107,6 +163,7 @@ def download_sunflower_folder():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/download-maize', methods=['GET'])
+@require_login(admin_only=True)
 def download_maize_folder():
     try:
         temp_dir = 'temp_maize_folder'
@@ -157,6 +214,7 @@ def download_maize_folder():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/download-tomato', methods=['GET'])
+@require_login(admin_only=True)
 def download_tomato_folder():
     try:
         temp_dir = 'temp_tomato_folder'
@@ -224,243 +282,288 @@ try:
 except Exception as e:
     print(f"Error loading YOLO model: {e}")
 
-# Pre-calculate reference image width if available
-ref_width = 100.0
-try:
-    ref_img_path = None
-    for name in ['ref_image.JPG', 'ref_image.jpg', 'ref_image.png']:
-        if os.path.exists(name):
-            ref_img_path = name
-            break
 
-    if ref_img_path and yolo_model:
-        ref_img = cv2.imread(ref_img_path)
-        if ref_img is not None:
-            ref_res = yolo_model(ref_img)
-            if len(ref_res[0].boxes.xyxy) > 0:
-                ref_x1, ref_y1, ref_x2, ref_y2 = ref_res[0].boxes.xyxy[0, :]
-                ref_width = float(ref_x2 - ref_x1)
-                print(f"Calculated reference width: {ref_width}")
-except Exception as e:
-    print(f"Error calculating reference width: {e}")
+def get_yolo():
+    global yolo_model
+    if yolo_model is None and os.path.exists('best.pt'):
+        yolo_model = YOLO('best.pt')
+    return yolo_model
+
+
+# ---------- Image helpers ----------
+
+def decode_base64_image(base64_str):
+    """Base64 text (optionally a data: URI) -> raw bytes, or None if it can't be decoded."""
+    if not isinstance(base64_str, str) or not base64_str.strip():
+        return None
+    if ',' in base64_str:
+        base64_str = base64_str.split(',', 1)[1]
+    base64_str = base64_str.replace('\n', '').replace('\r', '').replace(' ', '+')
+    base64_str += '=' * (-len(base64_str) % 4)
+    try:
+        return base64.b64decode(base64_str, validate=False)
+    except Exception as err:
+        print(f"Base64 decoding failed: {err}")
+        return None
+
+
+def open_image(raw_bytes):
+    """Raw bytes -> RGB PIL image (EXIF rotation applied), or None."""
+    if not raw_bytes:
+        return None
+    try:
+        img_pil = Image.open(io.BytesIO(raw_bytes))
+        img_pil = ImageOps.exif_transpose(img_pil)
+        return img_pil.convert("RGB")
+    except Exception as pil_err:
+        print(f"PIL Image.open failed: {pil_err}. Trying OpenCV fallback...")
+    try:
+        cv_img = cv2.imdecode(np.frombuffer(raw_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if cv_img is not None:
+            return Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB))
+    except Exception as cv_err:
+        print(f"OpenCV decoding failed: {cv_err}")
+    return None
+
+
+def detect_plants(image):
+    """Runs YOLO on a 400x400 RGB image. Returns the list of boxes found."""
+    model = get_yolo()
+    if model is None:
+        raise RuntimeError("YOLO model best.pt not found on server.")
+    result = model(cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR))
+    boxes = []
+    for box in result[0].boxes:
+        x1, y1, x2, y2 = (int(c) for c in box.xyxy[0].tolist())
+        conf = float(box.conf[0]) if hasattr(box, 'conf') and len(box.conf) > 0 else 1.0
+        boxes.append({"coordinate1": [x1, y1], "coordinate2": [x2, y2], "confidence": round(conf, 2)})
+    return boxes
+
+
+def to_jpeg(image):
+    buf = io.BytesIO()
+    image.save(buf, format='JPEG')
+    return buf.getvalue()
+
 
 @app.route('/')
 def hello_world():
     return 'Hello, world!'
 
+
+# Plant detection for data collection: YOLO only, for every logged-in user.
+# The other models (growth stage, fruit count, weight) run only from /admin/analyze.
 @app.route('/process_image', methods=['POST'])
+@require_login()
 def process_image():
     try:
         raw_bytes = None
 
-        # 1. Handle multipart/form-data file upload
+        # 1. multipart/form-data file upload
         if request.files:
             file_key = 'image' if 'image' in request.files else ('file' if 'file' in request.files else list(request.files.keys())[0])
-            file = request.files[file_key]
-            raw_bytes = file.read()
+            raw_bytes = request.files[file_key].read()
 
-        # 2. Handle JSON or form payload
+        # 2. JSON or form payload with base64 text
         if raw_bytes is None:
             data = request.get_json(force=True, silent=True) or request.form
             if data is not None and ('image' in data or 'file' in data or 'img' in data):
-                base64_str = data.get('image') or data.get('file') or data.get('img')
-                if not isinstance(base64_str, str) or not base64_str.strip():
+                raw_bytes = decode_base64_image(data.get('image') or data.get('file') or data.get('img'))
+                if raw_bytes is None:
                     return jsonify({"error": "No valid base64 image data found in JSON payload"}), 400
 
-                print(f"DEBUG: Received base64_str of length {len(base64_str)}.")
-                #print(f"DEBUG: base64_str snippet: {base64_str[:100]}")
-                if ',' in base64_str:
-                    base64_str = base64_str.split(',', 1)[1]
-                # Remove all newlines, carriage returns, and spaces
-                base64_str = base64_str.replace('\n', '').replace('\r', '').replace(' ', '+')
-                missing_padding = len(base64_str) % 4
-                if missing_padding:
-                    base64_str += '=' * (4 - missing_padding)
-                try:
-                    raw_bytes = base64.b64decode(base64_str, validate=False)
-                    print(f"DEBUG: b64decode successful. raw_bytes length: {len(raw_bytes)}")
-                except Exception as b64_err:
-                    print(f"Base64 decoding failed: {b64_err}")
-                    return jsonify({"error": f"Invalid base64 encoding: "}), 400
-
-        # 3. Handle raw binary POST body
+        # 3. raw binary body
         if raw_bytes is None and not request.is_json and request.data:
             raw_bytes = request.data
-            print(f"DEBUG: Received raw binary request.data of length: {len(raw_bytes)}")
 
-        if not raw_bytes or len(raw_bytes) == 0:
-            print("Error in process_image: No valid image data provided.")
+        if not raw_bytes:
             return jsonify({"error": "No valid image data or file provided in request"}), 400
-        else:
-            print(f"DEBUG: Final raw_bytes snippet:")
 
-        # Decode image using PIL with OpenCV fallback
-        image = None
-        try:
-            image_stream = io.BytesIO(raw_bytes)
-            img_pil = Image.open(image_stream)
-            img_pil = ImageOps.exif_transpose(img_pil)  # Auto-rotate based on EXIF tag
-            image = img_pil.convert("RGB")
-        except Exception as pil_err:
-            print(f"PIL Image.open failed: {pil_err}. Trying OpenCV fallback...")
-            try:
-                nparr = np.frombuffer(raw_bytes, np.uint8)
-                cv_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                if cv_img is not None:
-                    cv_img_rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-                    image = Image.fromarray(cv_img_rgb)
-            except Exception as cv_err:
-                print(f"OpenCV decoding failed: {cv_err}")
-
+        image = open_image(raw_bytes)
         if image is None:
-            # Print the first 20 bytes in hex for debugging
-            if raw_bytes:
-                hex_dump = ' '.join(f'{b:02x}' for b in raw_bytes[:20])
-                print(f"Error in process_image: Cannot identify image file. First 20 bytes: {hex_dump}")
-            else:
-                print("Error in process_image: Cannot identify image file from input bytes (raw_bytes is empty).")
-
-            # Dump the failing bytes to disk for inspection
-            try:
-                with open("debug_failed_image.bin", "wb") as f:
-                    f.write(raw_bytes)
-                print("DEBUG: Dumped raw_bytes to debug_failed_image.bin")
-            except Exception as e:
-                print("DEBUG: Failed to write debug_failed_image.bin:", e)
-
             return jsonify({"error": "Cannot identify image file. Please provide a valid image (JPEG/PNG)."}), 400
 
-        # Resize image to 400x400 pixels before processing
         image = image.resize((400, 400))
+        boxes = detect_plants(image)
 
-        img = np.array(image)
-
-        # Ensure proper channel order for OpenCV (RGB -> BGR)
-        img_cv = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-
-        global yolo_model
-        if yolo_model is None:
-            if os.path.exists('best.pt'):
-                yolo_model = YOLO('best.pt')
-            else:
-                return jsonify({"error": "YOLO model best.pt not found on server."}), 500
-
-        result = yolo_model(img_cv)
-
-        x1, y1, x2, y2 = 0, 0, image.width, image.height
-        distance = 0.0
-        boxes_detected = []
-
-        if len(result[0].boxes) > 0:
+        if boxes:
             draw = ImageDraw.Draw(image)
-            for box in result[0].boxes:
-                coords = box.xyxy[0].tolist()
-                bx1, by1, bx2, by2 = int(coords[0]), int(coords[1]), int(coords[2]), int(coords[3])
-                conf = float(box.conf[0]) if hasattr(box, 'conf') and len(box.conf) > 0 else 1.0
-
-                # Draw thick red bounding box rectangle
-                draw.rectangle([(bx1, by1), (bx2, by2)], outline='red', width=5)
-                boxes_detected.append({
-                    "coordinate1": [bx1, by1],
-                    "coordinate2": [bx2, by2],
-                    "confidence": round(conf, 2)
-                })
-
-            # Primary bounding box used for focal distance calculation
-            # x1_b, y1_b, x2_b, y2_b = result[0].boxes.xyxy[0, :]
-            # x1, y1, x2, y2 = float(x1_b), float(y1_b), float(x2_b), float(y2_b)
-            # w = x2 - x1
-            # if w > 0:
-                #focal_len_image = Focal_Length_Finder(Known_distance_front, Known_width_front, ref_width)
-                #distance = float(Distance_finder(focal_len_image, Known_width_front, w))
-                #print(f"Detected {len(boxes_detected)} bounding box(es). Distance: {distance} cm")
-
-            # Call Ollama process_image
-            try:
-                # with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_img:
-                #     temp_img_path = temp_img.name
-                # image.save(temp_img_path, format="JPEG")
-                #base64_string = base64.b64encode(raw_bytes).decode("utf-8")
-                ollama_byte_array = io.BytesIO()
-                image.save(ollama_byte_array, format='JPEG') # Reduce quality slightly for speed
-                resized_bytes = ollama_byte_array.getvalue()
-                ollama_response = ollama_process_image_bytes(resized_bytes)
-                #ollama_response = ollama_process_image(base64_string)#temp_img_path)
-                print("#########", ollama_response)
-                if "error" in ollama_response:
-                    raise Exception(ollama_response["error"])
-
-                stages = ollama_response.get('growth_stages', [])
-                if len(stages) > 1:
-                    stage_name = stages[0].get('growth_stage_name', '') + ", " + stages[1].get('growth_stage_name', '')
-                elif len(stages) == 1:
-                    stage_name = stages[0].get('growth_stage_name', '')
-                else:
-                    stage_name = "Unknown"
-
-                final_ollama_result = stage_name
-
-                try:
-                    tomato_counts = ollama_count_tomatoes_bytes(resized_bytes)
-                    if "error" in tomato_counts:
-                        raise Exception(tomato_counts["error"])
-
-                    tomato_count_result = (
-                        f"\nRaw: {tomato_counts.get('raw_count', 0)} \n"
-                        f"Semi-ripe: {tomato_counts.get('semi_ripe_count', 0)} \n"
-                        f"Ripe: {tomato_counts.get('ripe_count', 0)} \n"
-                        f"Total: {tomato_counts.get('total_count', 0)}"
-                    )
-
-                    try:
-                        ripe_and_semi_ripe_count = (
-                            tomato_counts.get('semi_ripe_count', 0) + tomato_counts.get('ripe_count', 0)
-                        )
-                        if ripe_and_semi_ripe_count >0:
-                            estimated_weight = float(tomatoWeightEstimation(ripe_and_semi_ripe_count))
-                        else:
-                            estimated_weight = 0.1
-                    except Exception as e:
-                        print(f"Error calling tomatoWeightEstimation: {e}")
-                        estimated_weight = None
-                except Exception as e:
-                    print(f"Error calling Ollama count_tomatoes: ")
-                    tomato_count_result = None
-                    estimated_weight = None
-
-            except Exception as e:
-                print(f"Error calling Ollama process_image: ")
-                final_ollama_result = None
-                tomato_count_result = None
-                estimated_weight = None
-            # finally:
-            #     if 'temp_img_path' in locals() and os.path.exists(temp_img_path):
-            #         os.remove(temp_img_path)
+            for b in boxes:
+                draw.rectangle([tuple(b["coordinate1"]), tuple(b["coordinate2"])], outline='red', width=5)
         else:
             print("No bounding boxes detected by YOLO model for this image.")
-            final_ollama_result = None
-            tomato_count_result = None
-            estimated_weight = None
-
-        img_byte_array = io.BytesIO()
-        image.save(img_byte_array, format='JPEG')
-        encoded_img_data = base64.b64encode(img_byte_array.getvalue()).decode()
 
         return jsonify({
-            "image": encoded_img_data,
-            "coordinate1": [float(x1), float(y1)],
-            "coordinate2": [float(x2), float(y2)],
-            "distance": round(float(distance), 2),
-            "box_count": len(boxes_detected),
-            "boxes": boxes_detected,
-            "ollama_result": final_ollama_result,
-            "tomato_count": tomato_count_result,
-            "estimated_weight": round(estimated_weight,2)
+            "image": base64.b64encode(to_jpeg(image)).decode(),
+            "coordinate1": [0.0, 0.0],
+            "coordinate2": [float(image.width), float(image.height)],
+            "distance": 0.0,
+            "box_count": len(boxes),
+            "boxes": boxes,
+            # Kept for older app versions; these models now run only for the admin.
+            "ollama_result": None,
+            "tomato_count": None,
+            "estimated_weight": None,
         })
 
     except Exception as e:
         print(f"Error in process_image: {e}")
         return jsonify({"error": str(e)}), 500
+
+
+# ---------- Admin: yield models ----------
+
+def count_on_photo(index, base64_str, plants_detected):
+    """Fruit counting on one stored photo. Never raises; errors are reported in the dict.
+
+    YOLO is not run here: plant detection happens in the app when the photo is taken,
+    and `plants_detected` is that saved result. Photos with no plant, or with no saved
+    result (taken before detection was required), are skipped."""
+    result = {"image": index, "plantsDetected": plants_detected, "totalCount": 0, "error": None}
+    if plants_detected is None:
+        result["error"] = "No plant detection saved for this photo"
+        return result
+    if plants_detected <= 0:
+        result["error"] = "No plant detected when the photo was taken"
+        return result
+    image = open_image(decode_base64_image(base64_str))
+    if image is None:
+        result["error"] = "Could not read photo"
+        return result
+    image = image.resize((400, 400))
+
+    jpeg = to_jpeg(image)
+    counts = ollama_count_tomatoes_bytes(jpeg)
+    if "error" in counts:
+        result["error"] = f"Fruit counting failed: {counts['error']}"
+        return result
+    to_int = lambda v: max(0, int(v or 0))
+    result.update({
+        "rawCount": to_int(counts.get('raw_count')),
+        "semiRipeCount": to_int(counts.get('semi_ripe_count')),
+        "ripeCount": to_int(counts.get('ripe_count')),
+        "totalCount": to_int(counts.get('total_count')),
+        "_jpeg": jpeg,
+    })
+    return result
+
+
+def growth_stage_of(jpeg):
+    response = ollama_process_image_bytes(jpeg)
+    if "error" in response:
+        print(f"Growth stage failed: {response['error']}")
+        return None
+    names = [s.get('growth_stage_name', '') for s in response.get('growth_stages', [])[:2] if s.get('growth_stage_name')]
+    return ", ".join(names) if names else None
+
+
+@app.route('/admin/detect', methods=['POST'])
+@require_login(admin_only=True)
+def admin_detect():
+    """Runs plant detection (YOLO) for one plant's photos that the user took with plant
+    detection turned off, and saves each count on its entry (plantsDetected1/2/3), the
+    same field the app fills when detection runs at capture. Photos that already have a
+    count are left alone."""
+    try:
+        data = request.get_json(silent=True) or {}
+        plant_id = str(data.get('plant_id', ''))
+        if not ObjectId.is_valid(plant_id):
+            return jsonify({"error": "Invalid plant id"}), 400
+        pid = ObjectId(plant_id)
+        doc = tomato_collection.find_one({'_id': pid})
+        if not doc:
+            if maize_collection.find_one({'_id': pid}, {'_id': 1}) or sunflower_collection.find_one({'_id': pid}, {'_id': 1}):
+                return jsonify({"error": "No plant detection model for this crop"}), 400
+            return jsonify({"error": "Plant not found"}), 404
+
+        detected, errors = [], []
+        for entry in doc.get('dapData', []):
+            for n in (1, 2, 3):
+                photo = entry.get(f'image{n}Url')
+                if not photo or not entry.get(f'detectionSkipped{n}') or isinstance(entry.get(f'plantsDetected{n}'), (int, float)):
+                    continue
+                image = open_image(decode_base64_image(photo))
+                if image is None:
+                    errors.append({"entry_id": str(entry['_id']), "image": n, "error": "Could not read photo"})
+                    continue
+                try:
+                    count = len(detect_plants(image.resize((400, 400))))
+                except Exception as e:
+                    errors.append({"entry_id": str(entry['_id']), "image": n, "error": f"Plant detection failed: {e}"})
+                    continue
+                tomato_collection.update_one({'_id': pid, 'dapData._id': entry['_id']}, {'$set': {f'dapData.$.plantsDetected{n}': count}})
+                detected.append({"entry_id": str(entry['_id']), "dap": entry.get('selectedgp'), "image": n, "plantsDetected": count})
+
+        return jsonify({"success": True, "detected": detected, "errors": errors})
+    except Exception as e:
+        print(f"Error in admin_detect: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/admin/analyze', methods=['POST'])
+@require_login(admin_only=True)
+def admin_analyze():
+    """Runs the yield models on one tomato growth entry's photos and saves the results
+    on that entry (dapData.$.modelResults). Plant detection (YOLO) is not run: the plant
+    counts saved when the user took each photo are reused. Fruit counts come from the
+    photo with the highest total; the growth stage and weight estimate use that photo."""
+    try:
+        data = request.get_json(silent=True) or {}
+        plant_id, entry_id = str(data.get('plant_id', '')), str(data.get('entry_id', ''))
+        if not ObjectId.is_valid(plant_id) or not ObjectId.is_valid(entry_id):
+            return jsonify({"error": "Invalid plant or entry id"}), 400
+        pid, eid = ObjectId(plant_id), ObjectId(entry_id)
+
+        doc = tomato_collection.find_one({'_id': pid, 'dapData._id': eid}, {'dapData.$': 1})
+        if not doc:
+            if maize_collection.find_one({'_id': pid}, {'_id': 1}) or sunflower_collection.find_one({'_id': pid}, {'_id': 1}):
+                return jsonify({"error": "No models yet for this crop"}), 400
+            return jsonify({"error": "Growth entry not found"}), 404
+        entry = doc['dapData'][0]
+
+        def saved_count(i):
+            v = entry.get(f'plantsDetected{i}')
+            return int(v) if isinstance(v, (int, float)) else None
+
+        per_image = [count_on_photo(i, entry.get(key), saved_count(i))
+                     for i, key in enumerate(['image1Url', 'image2Url', 'image3Url'], 1) if entry.get(key)]
+        if not per_image:
+            return jsonify({"error": "This entry has no photos"}), 400
+
+        ok = [r for r in per_image if r["error"] is None]
+        results = {
+            "perImage": [{k: r.get(k) for k in ("image", "plantsDetected", "totalCount", "error")} for r in per_image],
+            "runAt": datetime.datetime.utcnow(),
+        }
+        if not ok:
+            results["error"] = per_image[0]["error"]
+        else:
+            best = max(ok, key=lambda r: (r["totalCount"], r["ripeCount"] + r["semiRipeCount"]))
+            ripe_and_semi = best["ripeCount"] + best["semiRipeCount"]
+            try:
+                weight = max(0.0, float(tomatoWeightEstimation(ripe_and_semi))) if ripe_and_semi > 0 else 0.0
+            except Exception as e:
+                print(f"Error calling tomatoWeightEstimation: {e}")
+                weight = None
+            results.update({
+                "growthStage": growth_stage_of(best["_jpeg"]),
+                "rawCount": best["rawCount"],
+                "semiRipeCount": best["semiRipeCount"],
+                "ripeCount": best["ripeCount"],
+                "totalCount": best["totalCount"],
+                "estimatedWeight": round(weight, 2) if weight is not None else None,
+                "bestImage": best["image"],
+                "error": None if weight is not None else "Weight estimation failed",
+            })
+
+        tomato_collection.update_one({'_id': pid, 'dapData._id': eid}, {'$set': {'dapData.$.modelResults': results}})
+        results["runAt"] = results["runAt"].isoformat() + 'Z'
+        return jsonify({"success": True, "results": results})
+
+    except Exception as e:
+        print(f"Error in admin_analyze: {e}")
+        return jsonify({"error": str(e)}), 500
+
 
 
 if __name__ == '__main__':

@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const maizeSchema = new mongoose.Schema({
+    // The plot (Models/plot.js) this plant belongs to; empty for records made before plots existed
+    plot: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Plot',
+    },
     cropname: {
         type: String,
         require: true

@@ -46,6 +46,12 @@ const userSchema = new mongoose.Schema({
         type: String
     },
 
+    // Run tomato plant detection (YOLO) when taking photos in the app. Default on.
+    plantDetection: {
+        type: Boolean,
+        default: true
+    },
+
     farms: [
         {
             type: mongoose.Schema.Types.ObjectId,
